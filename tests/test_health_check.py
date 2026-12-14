@@ -673,6 +673,199 @@ class TestHealthCheckBackoff:
         )
         assert openrouter_entry.get("next_probe_at") is None
 
+    @pytest.mark.asyncio
+    async def test_stale_entry_pruned_after_real_traffic_recovery(self):
+        """A past-due entry on a now-healthy upstream is pruned on _tick.
+
+        Regression: recovered (healthy) upstreams kept a stale past-due
+        _next_probe_at entry forever, pinning the _run sleep at 0.
+        """
+        cfg = _make_config(
+            health_enabled=True,
+            backoff_base_seconds=60.0,
+            backoff_max_seconds=1800.0,
+            backoff_multiplier=2.0,
+        )
+        metrics = MetricsCollector()
+        clock = _FixedClock()
+        router = RichardRouter(cfg, metrics=metrics, clock=clock)
+        nvidia_upstream = next(
+            u for u in cfg.virtual_models["coding"].upstreams if u.name == "nvidia"
+        )
+        key = (nvidia_upstream.name, nvidia_upstream.base_url, nvidia_upstream.model)
+        task = HealthCheckTask(router, cfg.health_check, metrics)
+
+        for _ in range(3):
+            metrics.record_attempt("coding", "nvidia", "http_error", 503, "TimeoutException")
+        fail_client = AsyncMock()
+        fail_client.post = AsyncMock(
+            return_value=httpx.Response(503, json={"error": {"message": "down"}})
+        )
+        with patch.object(router, "_client_for", return_value=fail_client):
+            await task._tick()
+        assert task._next_probe_at[key] == clock.now + 60.0
+        assert task._probe_failures[key] == 1
+
+        # Backoff window elapses, then real traffic recovers the upstream:
+        # enough successes to clear consecutive failures and error rate.
+        clock.now += 61.0
+        for _ in range(20):
+            metrics.record_attempt("coding", "nvidia", "success", 200)
+        entry = next(
+            e for e in metrics.snapshot().virtual_models["coding"] if e["name"] == "nvidia"
+        )
+        assert entry["status"] == "healthy"
+
+        ok_client = AsyncMock()
+        ok_client.post = AsyncMock(return_value=httpx.Response(200, json={"id": "ok"}))
+        with patch.object(router, "_client_for", return_value=ok_client):
+            await task._tick()
+
+        ok_client.post.assert_not_called()
+        assert key not in task._next_probe_at
+        assert key not in task._probe_failures
+        assert task.get_next_probe_at(nvidia_upstream) is None
+        assert task._compute_soonest_probe() is None
+
+    @pytest.mark.asyncio
+    async def test_compute_soonest_probe_ignores_past_due_entries(self):
+        """Spin guard: only future timestamps count toward the _run sleep."""
+        cfg = _make_config(health_enabled=True)
+        metrics = MetricsCollector()
+        clock = _FixedClock()
+        router = RichardRouter(cfg, metrics=metrics, clock=clock)
+        task = HealthCheckTask(router, cfg.health_check, metrics)
+        nvidia_upstream, openrouter_upstream = cfg.virtual_models["coding"].upstreams
+
+        nvidia_key = router._client_cache_key(nvidia_upstream)
+        openrouter_key = router._client_cache_key(openrouter_upstream)
+        task._next_probe_at[nvidia_key] = clock.now - 10.0
+        task._probe_failures[nvidia_key] = 2
+
+        # Only a past-due (stale, healthy) entry -> no soonest probe -> _run
+        # falls back to the full interval instead of sleeping 0.
+        assert task._compute_soonest_probe() is None
+
+        # A genuinely future entry is still honoured.
+        task._next_probe_at[openrouter_key] = clock.now + 30.0
+        assert task._compute_soonest_probe() == clock.now + 30.0
+
+    @pytest.mark.asyncio
+    async def test_future_entry_on_healthy_upstream_retained_across_flap(self):
+        """Future entries are not pruned while healthy, so backoff survives a flap."""
+        cfg = _make_config(
+            health_enabled=True,
+            backoff_base_seconds=60.0,
+            backoff_max_seconds=1800.0,
+            backoff_multiplier=2.0,
+        )
+        metrics = MetricsCollector()
+        clock = _FixedClock()
+        router = RichardRouter(cfg, metrics=metrics, clock=clock)
+        nvidia_upstream = next(
+            u for u in cfg.virtual_models["coding"].upstreams if u.name == "nvidia"
+        )
+        key = (nvidia_upstream.name, nvidia_upstream.base_url, nvidia_upstream.model)
+        task = HealthCheckTask(router, cfg.health_check, metrics)
+
+        for _ in range(3):
+            metrics.record_attempt("coding", "nvidia", "http_error", 503, "TimeoutException")
+        fail_client = AsyncMock()
+        fail_client.post = AsyncMock(
+            return_value=httpx.Response(503, json={"error": {"message": "down"}})
+        )
+        with patch.object(router, "_client_for", return_value=fail_client):
+            await task._tick()
+        assert task.get_next_probe_at(nvidia_upstream) == clock.now + 60.0
+
+        # Recover via real traffic while the entry is still in the future.
+        clock.now += 30.0
+        for _ in range(20):
+            metrics.record_attempt("coding", "nvidia", "success", 200)
+        entry = next(
+            e for e in metrics.snapshot().virtual_models["coding"] if e["name"] == "nvidia"
+        )
+        assert entry["status"] == "healthy"
+
+        ok_client = AsyncMock()
+        ok_client.post = AsyncMock(return_value=httpx.Response(200, json={"id": "ok"}))
+        with patch.object(router, "_client_for", return_value=ok_client):
+            await task._tick()
+        # Future entry + failure history retained despite the healthy interval.
+        assert task.get_next_probe_at(nvidia_upstream) == 1000.0 + 60.0
+        assert task._probe_failures[key] == 1
+
+        # Flap back to degraded before the backoff window elapses: not probed yet.
+        for _ in range(3):
+            metrics.record_attempt("coding", "nvidia", "http_error", 503, "TimeoutException")
+        with patch.object(router, "_client_for", return_value=ok_client):
+            await task._tick()
+        ok_client.post.assert_not_called()
+
+        # Once due, the probe fires.
+        clock.now += 31.0
+        with patch.object(router, "_client_for", return_value=ok_client):
+            await task._tick()
+        ok_client.post.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_shared_cache_key_retained_when_eligible_in_one_vm(self):
+        """Same (name, base_url, model) in two VMs: eligible in one -> retained.
+
+        ClientCacheKey has no VM component, so pruning must be by cache key
+        across all VMs: a healthy VM must not prune the entry a degraded VM
+        still needs, and the degraded VM must be probed.
+        """
+        shared = Upstream(
+            name="shared",
+            base_url="https://shared.test/v1",
+            model="shared/model",
+            api_key_env="TEST_SHARED_KEY",
+        )
+        cfg = RouterConfig(
+            virtual_models={
+                "alpha": VirtualModel(name="alpha", upstreams=(shared,)),
+                "beta": VirtualModel(name="beta", upstreams=(shared,)),
+            },
+            failover=FailoverConfig(),
+            observability=ObservabilityConfig(expose_upstream_header=True),
+            health_check=HealthCheckConfig(
+                enabled=True,
+                interval_seconds=60.0,
+                probe_max_tokens=1,
+                probe_timeout_seconds=10.0,
+                probe_statuses=("degraded", "down"),
+                backoff_base_seconds=60.0,
+                backoff_max_seconds=1800.0,
+                backoff_multiplier=2.0,
+            ),
+        )
+        metrics = MetricsCollector()
+        clock = _FixedClock()
+        router = RichardRouter(cfg, metrics=metrics, clock=clock)
+        task = HealthCheckTask(router, cfg.health_check, metrics)
+        key = router._client_cache_key(shared)
+
+        # alpha healthy, beta degraded; entry is past-due.
+        for _ in range(5):
+            metrics.record_attempt("alpha", "shared", "success", 200)
+        for _ in range(3):
+            metrics.record_attempt("beta", "shared", "http_error", 503, "TimeoutException")
+        task._next_probe_at[key] = clock.now - 5.0
+        task._probe_failures[key] = 2
+
+        ok_client = AsyncMock()
+        ok_client.post = AsyncMock(return_value=httpx.Response(200, json={"id": "ok"}))
+        with patch.object(router, "_client_for", return_value=ok_client):
+            await task._tick()
+
+        # Degraded VM probed exactly once (healthy VM skipped, shared key kept).
+        ok_client.post.assert_called_once()
+        assert key in task._next_probe_at
+        # Probe success reset the backoff rather than pruning the entry.
+        assert task._probe_failures[key] == 0
+        assert task.get_next_probe_at(shared) == clock.now + 60.0
+
 
 # ── Task 4: Lifecycle wiring ────────────────────────────────────────────────
 

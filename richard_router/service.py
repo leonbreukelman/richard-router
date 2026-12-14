@@ -908,10 +908,17 @@ class HealthCheckTask:
         return out
 
     def _compute_soonest_probe(self) -> float | None:
-        """Earliest in-flight backoff timestamp, or None if nothing is being tracked."""
-        if not self._next_probe_at:
-            return None
-        return min(self._next_probe_at.values())
+        """Earliest future backoff timestamp, or None if nothing is being tracked.
+
+        Only future timestamps count: a past-due entry for an upstream that is
+        no longer probe-eligible (e.g. recovered to healthy via real traffic)
+        would otherwise pin the _run sleep at 0 and spin the loop. Past-due
+        entries are pruned in _tick; ignoring them here keeps _run advancing
+        at the normal interval regardless.
+        """
+        now = self._router.clock()
+        future = [ts for ts in self._next_probe_at.values() if ts > now]
+        return min(future) if future else None
 
     def start(self) -> None:
         if self._task is not None and not self._task.done():
@@ -959,6 +966,30 @@ class HealthCheckTask:
         probe_statuses = set(self._config.probe_statuses)
         cfg = self._router.config
         now = self._router.clock()
+
+        # Prune stale backoff entries: past-due entries for upstreams that are
+        # not probe-eligible in ANY virtual model. Eligibility is by cache key
+        # (name, base_url, model — no VM component), so an upstream shared
+        # across VMs keeps its entry if it is eligible in any one of them.
+        # Future entries on healthy upstreams are retained so a flap back to
+        # degraded within the backoff window still honours the schedule.
+        eligible: set[ClientCacheKey] = set()
+        for vm_name, entries in snapshot.virtual_models.items():
+            virtual = cfg.virtual_models.get(vm_name)
+            if virtual is None:
+                continue
+            for entry in entries:
+                if entry["status"] not in probe_statuses:
+                    continue
+                upstream = next(
+                    (u for u in virtual.upstreams if u.name == entry["name"]), None
+                )
+                if upstream is not None:
+                    eligible.add(self._router._client_cache_key(upstream))
+        for key, ts in list(self._next_probe_at.items()):
+            if key not in eligible and ts <= now:
+                del self._next_probe_at[key]
+                self._probe_failures.pop(key, None)
 
         for vm_name in sorted(snapshot.virtual_models):
             entries = snapshot.virtual_models[vm_name]
