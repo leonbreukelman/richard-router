@@ -21,6 +21,7 @@ Hermes does not need to know about NVIDIA, OpenRouter, or real model IDs.
 GET  /health
 GET  /v1/models
 POST /v1/chat/completions
+GET  /v1/pool
 ```
 
 `GET /v1/models` returns only your configured virtual models, for example:
@@ -46,6 +47,100 @@ Smoke check:
 ```bash
 curl http://127.0.0.1:4000/v1/models
 ```
+
+## Inbound authentication
+
+`config/router.yaml` enables optional bearer auth through one env var:
+
+```yaml
+auth:
+  api_key_env: RICHARD_ROUTER_API_KEY
+```
+
+Put a random key in `.env`:
+
+```bash
+RICHARD_ROUTER_API_KEY=<your key>
+```
+
+When that variable is set and non-empty, `GET /v1/models`, `GET /v1/pool`, and
+`POST /v1/chat/completions` require it — sent either as
+`Authorization: Bearer <key>` or `x-api-key: <key>`. A missing or wrong key
+returns `401 unauthorized`. `GET /health` is always open so probes keep working.
+When the variable is empty or unset, auth is off, which is fine for
+loopback-only development and not for anything reachable from a network.
+
+It is one shared inbound secret: turning it on affects loopback clients too, so
+set the key in each local Hermes profile as well. The variable reaches the
+server from the environment it starts with (`.env` via `dotenv`, systemd
+`EnvironmentFile`, Docker `env_file`); after editing `.env`, restart the router.
+
+```bash
+curl -H "Authorization: Bearer $RICHARD_ROUTER_API_KEY" http://127.0.0.1:4000/v1/models
+```
+
+### Status CLI with auth
+
+`richard-router status` sends the key from an environment variable whose name
+defaults to `RICHARD_ROUTER_API_KEY` (override with `--api-key-env NAME`). The
+CLI does not read `.env` itself, so load it first:
+
+```bash
+uv run dotenv -f .env run -- richard-router status
+```
+
+Without that wrapper the variable is missing and the command prints
+`HTTP 401: Unauthorized`. The same applies when polling, e.g.
+`uv run dotenv -f .env run -- watch -n 1 uv run richard-router status`.
+
+## Exposing on a LAN
+
+The commands above bind `127.0.0.1:4000`, so only local processes can connect.
+To serve other machines on your network, bind all interfaces or the host's LAN
+address:
+
+```bash
+uv run dotenv -f .env run -- uvicorn richard_router.main:app --host 0.0.0.0 --port 4000
+```
+
+(The `richard-router` CLI accepts the same `--host` / `--port` arguments.)
+
+Before exposing the port beyond loopback:
+
+- **Set `RICHARD_ROUTER_API_KEY`** (see above). Auth is off by default; without
+  a key, anything that can reach the port can spend your upstream provider keys.
+- **Limit the port at the firewall** to your subnet, e.g.
+  `sudo ufw allow from 10.88.1.0/24 to any port 4000 proto tcp`.
+- **Remember the transport is plain HTTP.** The bearer key and completion
+  traffic are unencrypted; keep it on a trusted network or put a
+  TLS-terminating reverse proxy in front. Do not forward this port to the
+  internet.
+- **Use a stable address.** If clients point at an IP, give the host a DHCP
+  reservation or a stable hostname; a lease change breaks those configs.
+
+A Hermes client on another machine then uses the LAN URL and sends the key from
+its own `.env`:
+
+```yaml
+custom_providers:
+  - name: richard-router
+    base_url: http://10.88.1.14:4000/v1
+    api_mode: chat_completions
+    key_env: RICHARD_ROUTER_API_KEY   # env var in the CLIENT's .env
+    discover_models: false
+    models:
+      coding:
+        context_length: 128000
+
+model:
+  provider: custom:richard-router
+  default: coding
+```
+
+`key_env` names an environment variable in the client's `.env` holding the
+router key; an inline `api_key:` works as well. The Docker image already binds
+`0.0.0.0`, so whenever its published port is reachable beyond the host, the
+same auth and firewall advice applies.
 
 ## Hermes profile setup
 
@@ -78,6 +173,8 @@ Test:
 ```bash
 hermes -p routertest chat -Q -q 'Reply exactly: ROUTER-OK'
 ```
+
+If inbound auth is enabled, add `key_env: RICHARD_ROUTER_API_KEY` (or an inline `api_key:`) to the provider entry and put the key in the profile's `.env`; otherwise Hermes gets `401 unauthorized`.
 
 ## Failover policy
 
