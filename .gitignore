@@ -11,6 +11,7 @@ venv/
 .env.*
 !.env.example
 config/router.yaml
+config/router.yaml.*
 config/*.local.yaml
 
 # Runtime artifacts and local review logs
